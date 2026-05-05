@@ -99,18 +99,33 @@ update_vm_state([X|Rest], VM, Job, [X|Updated]) :-
 % -------------------------------------------------------
 attempt_preemption(Job, States, NewStates, VM, Log) :-
     get_priority(Job, high),
-    member(vm_state(VM, Avail, _), States),
-    get_cpu_cap(VM, TotalCPU), get_mem_cap(VM, TotalMEM),
+
+    member(vm_state(VM, AvailCPU, AvailMEM), States),
+
+    get_cpu_cap(VM, TotalCPU),
+    get_mem_cap(VM, TotalMEM),
+
+    % VM must have something allocated
+    UsedCPU is TotalCPU - AvailCPU,
+    UsedMEM is TotalMEM - AvailMEM,
+    (UsedCPU > 0 ; UsedMEM > 0),
+
+    % Check if job fits in TOTAL capacity
     get_cpu_req(Job, JC), JC =< TotalCPU,
     get_mem_req(Job, JM), JM =< TotalMEM,
-    UsedCPU is TotalCPU - Avail, UsedCPU > 0,
-    maplist(restore_vm(VM, TotalCPU, TotalMEM), States, Freed),
-    update_vm_state(Freed, VM, Job, NewStates),
+
+    % Restore VM to full capacity (simulate eviction safely)
+    maplist(restore_vm(VM, TotalCPU, TotalMEM), States, FreedStates),
+
+    % Validate assignment AFTER preemption
+    valid_assignment(Job, vm_state(VM, TotalCPU, TotalMEM)),
+
+    update_vm_state(FreedStates, VM, Job, NewStates),
+
     atomic_list_concat(['[PREEMPT] ', Job, ' forced onto ', VM], Log).
 
-restore_vm(VM, C, M, vm_state(VM,_,_), vm_state(VM,C,M)) :- !.
-restore_vm(_, _, _, X, X).
-
+restore_vm(VM, CPU, MEM, vm_state(VM,_,_), vm_state(VM,CPU,MEM)) :- !.
+restore_vm(_, _, _, State, State).
 % -------------------------------------------------------
 % DAG TOPOLOGICAL SORT
 % -------------------------------------------------------
@@ -143,9 +158,13 @@ sort_jobs(Jobs, Sorted) :-
 % COST
 % -------------------------------------------------------
 total_cost([], 0).
+total_cost([(_,unscheduled)|Rest], Total) :-
+    total_cost(Rest, Total).
 total_cost([(_,VM)|Rest], Total) :-
-    get_cost(VM, C), total_cost(Rest, R), Total is C + R.
-
+    VM \= unscheduled,
+    get_cost(VM, C),
+    total_cost(Rest, R),
+    Total is C + R.
 % -------------------------------------------------------
 % CORE SCHEDULER
 % -------------------------------------------------------
@@ -165,12 +184,19 @@ schedule([Job|Rest], VMStates, [(Job,VM)|Assigns], Trace) :-
         atomic_list_concat([Job, '->', VM, ' cost=', C, ' (preempted)'], Exp),
         ExtraLog = [PLog]
     ),
-    !,
     schedule(Rest, NewStates, Assigns, SubTrace),
     append(ExtraLog, [Exp|SubTrace], Trace).
 
 schedule([Job|Rest], VMStates, [(Job, unscheduled)|Assigns], Trace) :-
+    \+ (
+        member(vm_state(VM,CPU,MEM), VMStates),
+        valid_assignment(Job, vm_state(VM,CPU,MEM))
+    ),
+    % No preemption possible
+    \+ attempt_preemption(Job, VMStates, _, _, _),
+
     atomic_list_concat(['[SKIPPED] ', Job, ' -- no valid VM'], Exp),
+
     schedule(Rest, VMStates, Assigns, SubTrace),
     Trace = [Exp|SubTrace].
 
