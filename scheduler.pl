@@ -69,6 +69,11 @@ get_speed(V, S)     :- ( speed(V, S)     -> true ; user_speed(V, S) ).
 :- dynamic rag_assignment_edge/2.
 :- dynamic rag_capacity_edge/3.
 
+:- dynamic dt_node/6.      % dt_node(ID, ParentID, Label, GCost, FCost, Status)
+:- dynamic dt_ctr/1.
+:- dynamic dt_exp_step/2.  % dt_exp_step(StepN, NodeID)
+:- dynamic dt_exp_ctr/1.
+
 build_rag :-
     retractall(rag_job_node(_)),
     retractall(rag_vm_node(_)),
@@ -214,21 +219,6 @@ update_vm_state([X|Rest], VM, Job, [X|Updated]) :-
     X = vm_state(Other,_,_), Other \= VM,
     update_vm_state(Rest, VM, Job, Updated).
 
-attempt_preemption(Job, States, NewStates, VM, Log) :-
-    get_priority(Job, high),
-    member(vm_state(VM, AvailCPU, AvailMEM), States),
-    get_cpu_cap(VM, TotalCPU), get_mem_cap(VM, TotalMEM),
-    UsedCPU is TotalCPU - AvailCPU, UsedMEM is TotalMEM - AvailMEM,
-    (UsedCPU > 0 ; UsedMEM > 0),
-    get_cpu_req(Job, JC), JC =< TotalCPU,
-    get_mem_req(Job, JM), JM =< TotalMEM,
-    maplist(restore_vm(VM, TotalCPU, TotalMEM), States, FreedStates),
-    valid_assignment(Job, vm_state(VM, TotalCPU, TotalMEM)),
-    update_vm_state(FreedStates, VM, Job, NewStates),
-    atomic_list_concat(['[PREEMPT] ', Job, ' forced onto ', VM], Log).
-
-restore_vm(VM, CPU, MEM, vm_state(VM,_,_), vm_state(VM,CPU,MEM)) :- !.
-restore_vm(_, _, _, State, State).
 
 % ============================================================
 %  TOPOLOGICAL SORT (enhanced with validation)
@@ -256,6 +246,32 @@ sort_jobs(Jobs, Sorted) :-
     include(is_high_priority, Jobs, High),
     exclude(is_high_priority, Jobs, Low),
     append(High, Low, Sorted).
+
+% ============================================================
+%  DECISION TREE INSTRUMENTATION
+% ============================================================
+
+dt_init :-
+    retractall(dt_node(_,_,_,_,_,_)),
+    retractall(dt_ctr(_)),
+    retractall(dt_exp_step(_,_)),
+    retractall(dt_exp_ctr(_)),
+    assert(dt_ctr(0)),
+    assert(dt_exp_ctr(0)).
+
+dt_new_id(ID) :- retract(dt_ctr(N)), ID is N+1, assert(dt_ctr(ID)).
+
+dt_record(ID, PID, Label, G, F) :- assert(dt_node(ID, PID, Label, G, F, open)).
+
+dt_set_status(ID, S) :-
+    retract(dt_node(ID, P, L, G, F, _)),
+    assert(dt_node(ID, P, L, G, F, S)).
+
+dt_mark_path(none) :- !.
+dt_mark_path(ID) :-
+    dt_node(ID, PID, _, _, _, _),
+    dt_set_status(ID, optimal),
+    dt_mark_path(PID).
 
 % ============================================================
 %  A* SEARCH
@@ -288,42 +304,61 @@ heuristic([Job|Rest], H) :-
 % Open list entry: f_cost-astar_state(...)
 % We simulate a priority queue using a sorted list on f = g + h
 
-astar_search(InitState, BestAssign, BestCost, BestTrace) :-
+astar_search(InitState, BestAssign, BestCost, BestNodeID) :-
     InitState = astar_state(Jobs, [], VMStates, 0),
     heuristic(Jobs, H0),
     F0 is H0,
-    astar_loop([F0-InitState], [], BestAssign, BestCost, BestTrace).
+    dt_init,
+    dt_new_id(RootID),
+    dt_record(RootID, none, root, 0, F0),
+    astar_loop(
+        [F0-astar_state(Jobs, [], VMStates, 0, RootID)],
+        [], BestAssign, BestCost, BestNodeID
+    ).
 
-astar_loop([], _, [], -1, []) :-
+astar_loop([], _, [], -1, none) :-
     write('[ERROR] A* found no solution.'), nl.
 
-astar_loop([_F-astar_state([], Assigned, _, GCost)|_], _, Assigned, GCost, []) :- !.
+astar_loop(
+    [_F-astar_state([], Assigned, _, GCost, NodeID)|_],
+    _, Assigned, GCost, NodeID
+) :-
+    dt_mark_path(NodeID), !.
 
-astar_loop([_F-Current|Open], Closed, BestAssign, BestCost, BestTrace) :-
-    Current = astar_state(Remaining, Assigned, VMStates, GCost),
-    ( member(Current, Closed) ->
-        astar_loop(Open, Closed, BestAssign, BestCost, BestTrace)
+astar_loop([_F-Current|Open], Closed, BestAssign, BestCost, BestNodeID) :-
+    Current = astar_state(Remaining, Assigned, VMStates, GCost, NodeID),
+    ( member(astar_state(Remaining, Assigned, VMStates, GCost, _), Closed) ->
+        dt_set_status(NodeID, pruned),
+        astar_loop(Open, Closed, BestAssign, BestCost, BestNodeID)
     ;
+        dt_set_status(NodeID, expanded),
+        retract(dt_exp_ctr(ES)), ES1 is ES+1, assert(dt_exp_ctr(ES1)),
+        assert(dt_exp_step(ES1, NodeID)),
         expand_astar(Current, Successors),
         maplist([Succ, FVal-Succ]>>(
-            Succ = astar_state(R, _, _, G),
+            Succ = astar_state(R, _, _, G, _),
             heuristic(R, H),
             FVal is G + H
         ), Successors, Weighted),
         append(Open, Weighted, OpenRaw),
-        sort(OpenRaw, NewOpen),       % sorted by f-cost (first element)
-        astar_loop(NewOpen, [Current|Closed], BestAssign, BestCost, BestTrace)
+        sort(OpenRaw, NewOpen),
+        astar_loop(NewOpen, [Current|Closed], BestAssign, BestCost, BestNodeID)
     ).
 
-expand_astar(astar_state([Job|Rest], Assigned, VMStates, GCost), Successors) :-
+expand_astar(astar_state([Job|Rest], Assigned, VMStates, GCost, ParentID), Successors) :-
     findall(
-        astar_state(Rest, [(Job,VM)|Assigned], NewStates, NewG),
+        astar_state(Rest, [(Job,VM)|Assigned], NewStates, NewG, ChildID),
         (
             member(vm_state(VM, CPU, MEM), VMStates),
             valid_assignment(Job, vm_state(VM, CPU, MEM)),
             update_vm_state(VMStates, VM, Job, NewStates),
             get_cost(VM, C),
-            NewG is GCost + C
+            NewG is GCost + C,
+            dt_new_id(ChildID),
+            atomic_list_concat([Job, '->', VM], Label),
+            heuristic(Rest, H),
+            F is NewG + H,
+            dt_record(ChildID, ParentID, Label, NewG, F)
         ),
         Successors
     ).
@@ -335,11 +370,107 @@ build_trace([(Job, VM)|Rest], [Exp|Trace]) :-
     atomic_list_concat([Job, '->', VM, ' cost=', C], Exp),
     build_trace(Rest, Trace).
 
+% ============================================================
+%  DECISION TREE VISUALIZATION
+% ============================================================
+
+n_spaces(N, S) :-
+    length(Codes, N), maplist(=(0' ), Codes), atom_codes(S, Codes).
+
+center_pad(Atom, W, Result) :-
+    atom_length(Atom, L),
+    ( L >= W -> Result = Atom
+    ;
+        Rem is W - L, Left is Rem // 2, Right is Rem - Left,
+        n_spaces(Left, LP), n_spaces(Right, RP),
+        atomic_list_concat([LP, Atom, RP], Result)
+    ).
+
+print_branch_cols(Col, N, _) :- Col >= N, !.
+print_branch_cols(Col, N, CW) :-
+    Half is CW // 2,
+    n_spaces(Half, SP), write(SP),
+    ( N =:= 1 -> write('|')
+    ; Col =:= 0 -> write('/')
+    ; Col =:= N-1 -> write('\\')
+    ; write('|')
+    ),
+    After is CW - Half - 1,
+    n_spaces(After, SA), write(SA),
+    Col1 is Col + 1,
+    print_branch_cols(Col1, N, CW).
+
+child_col_width(Children, CW) :-
+    findall(W, (
+        member(cinfo(_, Lab, G, F, _), Children),
+        atom_length(Lab, NL),
+        H is F - G, format(atom(GH),'g=~w,h=~w',[G,H]), atom_length(GH, GL),
+        W is max(NL, GL)
+    ), Ws),
+    max_list(Ws, MaxW),
+    CW is MaxW + 4.
+
+print_label_row(Children, CW) :-
+    maplist([cinfo(_,Lab,_,_,_)]>>(
+        center_pad(Lab, CW, P), write(P)
+    ), Children).
+
+print_gh_row(Children, CW) :-
+    maplist([cinfo(_,_,G,F,_)]>>(
+        H is F - G,
+        format(atom(GH),'g=~w,h=~w',[G,H]),
+        center_pad(GH, CW, P), write(P)
+    ), Children).
+
+print_best_row(Children, MinF, CW) :-
+    maplist([cinfo(_,_,_,F,_)]>>(
+        ( F =:= MinF -> center_pad('^', CW, P) ; n_spaces(CW, P) ),
+        write(P)
+    ), Children).
+
+print_decision_tree :-
+    nl, write('=== A* Decision Tree ==='), nl,
+    findall(N-ID, dt_exp_step(N, ID), Pairs),
+    sort(Pairs, Sorted),
+    ( Sorted = [] ->
+        write('  (no expansions recorded)'), nl
+    ;
+        maplist([N-ID]>>(print_expansion_step(N, ID)), Sorted)
+    ).
+
+print_expansion_step(StepN, NodeID) :-
+    dt_node(NodeID, _, Label, G, F, _),
+    H is F - G,
+    nl,
+    format('  Step ~w: ~w   g=~w h=~w f=~w~n', [StepN, Label, G, H, F]),
+    nl,
+    findall(cinfo(CID, CLabel, CG, CF, CStatus),
+            dt_node(CID, NodeID, CLabel, CG, CF, CStatus),
+            Children),
+    sort(Children, SortedC),
+    ( SortedC = [] ->
+        write('     (goal reached — schedule complete)'), nl
+    ;
+        findall(CF2, member(cinfo(_,_,_,CF2,_), SortedC), FCosts),
+        min_list(FCosts, MinF),
+        child_col_width(SortedC, CW),
+        length(SortedC, N),
+        write('  '), print_branch_cols(0, N, CW), nl,
+        write('  '), print_label_row(SortedC, CW), nl,
+        write('  '), print_gh_row(SortedC, CW), nl,
+        write('  '), print_best_row(SortedC, MinF, CW), nl
+    ).
+
+status_sym(optimal,  '*').
+status_sym(expanded, 'E').
+status_sym(pruned,   'P').
+status_sym(open,     'O').
+
 find_best_schedule(Jobs, BestAssign, BestCost, BestTrace) :-
     build_vm_states(VMStates),
     safe_topo_sort(Jobs, Sorted),
     InitState = astar_state(Sorted, [], VMStates, 0),
-    ( astar_search(InitState, RevAssign, BestCost, _) ->
+    ( astar_search(InitState, RevAssign, BestCost, _NodeID) ->
         reverse(RevAssign, BestAssign),
         build_trace(BestAssign, BestTrace)
     ;
@@ -347,79 +478,7 @@ find_best_schedule(Jobs, BestAssign, BestCost, BestTrace) :-
         BestAssign = [], BestCost = -1, BestTrace = []
     ).
 
-% ============================================================
-%  COST HELPER
-% ============================================================
 
-total_cost([], 0).
-total_cost([(_,unscheduled)|Rest], Total) :-
-    total_cost(Rest, Total).
-total_cost([(_,VM)|Rest], Total) :-
-    VM \= unscheduled,
-    get_cost(VM, C),
-    total_cost(Rest, R),
-    Total is C + R.
-
-% ============================================================
-%  ORIGINAL SCHEDULE/4 (kept for FCFS/RR benchmarks)
-% ============================================================
-
-schedule([], _, [], []).
-schedule([Job|Rest], VMStates, [(Job,VM)|Assigns], Trace) :-
-    (
-        member(vm_state(VM,CPU,MEM), VMStates),
-        valid_assignment(Job, vm_state(VM,CPU,MEM)),
-        update_vm_state(VMStates, VM, Job, NewStates),
-        get_cost(VM, C),
-        atomic_list_concat([Job, '->', VM, ' cost=', C], Exp),
-        ExtraLog = []
-    ;
-        attempt_preemption(Job, VMStates, NewStates, VM, PLog),
-        get_cost(VM, C),
-        atomic_list_concat([Job, '->', VM, ' cost=', C, ' (preempted)'], Exp),
-        ExtraLog = [PLog]
-    ),
-    schedule(Rest, NewStates, Assigns, SubTrace),
-    append(ExtraLog, [Exp|SubTrace], Trace).
-
-schedule([Job|Rest], VMStates, [(Job, unscheduled)|Assigns], Trace) :-
-    \+ (member(vm_state(VM,CPU,MEM), VMStates), valid_assignment(Job, vm_state(VM,CPU,MEM))),
-    \+ attempt_preemption(Job, VMStates, _, _, _),
-    atomic_list_concat(['[SKIPPED] ', Job, ' -- no valid VM'], Exp),
-    schedule(Rest, VMStates, Assigns, SubTrace),
-    Trace = [Exp|SubTrace].
-
-% ============================================================
-%  BENCHMARKS
-% ============================================================
-
-benchmark_fcfs(Jobs, Cost) :-
-    build_vm_states(States),
-    fcfs_assign(Jobs, States, Assign),
-    total_cost(Assign, Cost).
-
-fcfs_assign([], _, []).
-fcfs_assign([Job|Rest], States, [(Job,VM)|Assign]) :-
-    ( member(vm_state(VM,CPU,MEM), States),
-      valid_assignment(Job, vm_state(VM,CPU,MEM)), !,
-      update_vm_state(States, VM, Job, S2)
-    ; VM = unscheduled, S2 = States ),
-    fcfs_assign(Rest, S2, Assign).
-
-benchmark_rr(Jobs, Cost) :-
-    build_vm_states(States),
-    findall(V, member(vm_state(V,_,_), States), VMs),
-    rr_assign(Jobs, States, VMs, VMs, Assign),
-    total_cost(Assign, Cost).
-
-rr_assign([], _, _, _, []).
-rr_assign([J|Rest], States, [], All, A) :- rr_assign([J|Rest], States, All, All, A).
-rr_assign([Job|Rest], States, [VM|Cycle], All, [(Job,VM)|Assign]) :-
-    ( member(vm_state(VM,CPU,MEM), States),
-      valid_assignment(Job, vm_state(VM,CPU,MEM))
-    -> update_vm_state(States, VM, Job, S2)
-    ;  S2 = States ),
-    rr_assign(Rest, S2, Cycle, All, Assign).
 
 % ============================================================
 %  PRINT UTILITIES
@@ -599,10 +658,6 @@ run :-
     nl, write('Trace:'), nl,
     print_trace(Trace),
 
-    nl, write('--- Benchmark Comparison ---'), nl,
-    benchmark_fcfs(AllJobs, FCFSCost),
-    benchmark_rr(AllJobs, RRCost),
-    format('  FCFS Cost:        ~w~n', [FCFSCost]),
-    format('  Round Robin Cost: ~w~n', [RRCost]),
-    format('  A* Optimal Cost:  ~w~n', [Cost]),
+    print_decision_tree,
+
     nl, write('========================================'), nl.
