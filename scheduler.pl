@@ -1,8 +1,3 @@
-% Cloud Job Scheduler -- Decision Engine
-% Enhanced with: Resource Allocation Graph (RAG), A* Search,
-%                Admissible Heuristic, Dependency Validation
-% Features: Priority, DAG Dependencies, Preemption, Benchmarking, User Input
-
 :- use_module(library(lists)).
 :- use_module(library(apply)).
 
@@ -28,10 +23,6 @@ vm(v3). cpu_cap(v3,6). mem_cap(v3,8). cost(v3,8). speed(v3,1.5).
 :- dynamic user_vm/1.
 :- dynamic user_cpu_cap/2, user_mem_cap/2, user_cost/2, user_speed/2.
 
-% ============================================================
-%  ACCESSORS
-% ============================================================
-
 all_jobs(Jobs) :-
     findall(J, job(J), Pre),
     findall(J, user_job(J), User),
@@ -53,25 +44,15 @@ get_mem_cap(V, M)   :- ( mem_cap(V, M)   -> true ; user_mem_cap(V, M) ).
 get_cost(V, C)      :- ( cost(V, C)      -> true ; user_cost(V, C) ).
 get_speed(V, S)     :- ( speed(V, S)     -> true ; user_speed(V, S) ).
 
-% ============================================================
-%  RESOURCE ALLOCATION GRAPH (RAG)
-% ============================================================
-% The RAG models the scheduler's knowledge state as a graph:
-%   - job_node(J)           : a job vertex
-%   - vm_node(V)            : a VM vertex
-%   - request_edge(J, V)    : job J is requesting VM V
-%   - assignment_edge(V, J) : VM V has been assigned job J
-%   - capacity_edge(V,C,M)  : VM V has CPU=C, MEM=M remaining
-
 :- dynamic rag_job_node/1.
 :- dynamic rag_vm_node/1.
 :- dynamic rag_request_edge/2.
 :- dynamic rag_assignment_edge/2.
 :- dynamic rag_capacity_edge/3.
 
-:- dynamic dt_node/6.      % dt_node(ID, ParentID, Label, GCost, FCost, Status)
+:- dynamic dt_node/6.
 :- dynamic dt_ctr/1.
-:- dynamic dt_exp_step/2.  % dt_exp_step(StepN, NodeID)
+:- dynamic dt_exp_step/2.
 :- dynamic dt_exp_ctr/1.
 
 build_rag :-
@@ -88,16 +69,13 @@ build_rag :-
         get_cpu_cap(V, C), get_mem_cap(V, M),
         assert(rag_capacity_edge(V, C, M))
     ), VMs),
-    % Request edges: job requests every VM it could potentially use
     forall(
         (member(J, Jobs), member(V, VMs), can_allocate(J, rag_vm_state(V))),
         assert(rag_request_edge(J, V))
     ).
 
-% RAG state accessor — reads current capacity from RAG
 rag_vm_state(V, CPU, MEM) :- rag_capacity_edge(V, CPU, MEM).
 
-% Update RAG after an assignment: reduce capacity and add assignment edge
 rag_assign(Job, VM) :-
     rag_capacity_edge(VM, CPU, MEM),
     get_cpu_req(Job, C), get_mem_req(Job, M),
@@ -106,7 +84,6 @@ rag_assign(Job, VM) :-
     assert(rag_capacity_edge(VM, NCPU, NMEM)),
     assert(rag_assignment_edge(VM, Job)).
 
-% can_allocate using RAG capacity
 can_allocate_rag(Job, VM) :-
     rag_capacity_edge(VM, CPU, MEM),
     get_cpu_req(Job, C), C =< CPU,
@@ -126,12 +103,6 @@ print_rag :-
     ;
         forall(rag_assignment_edge(V,J), format('    ~w ==> ~w~n', [V,J]))
     ).
-
-% ============================================================
-%  DEPENDENCY VALIDATION
-% ============================================================
-% Explicit predicate-logic-based DAG validation.
-% Checks that depends_on edges form a strict DAG before scheduling.
 
 validate_dag(Jobs) :-
     ( detect_dep_cycle(Jobs, Cycle) ->
@@ -178,10 +149,6 @@ print_dependency_report(Jobs) :-
     write('  [Dependency Explanation]'), nl,
     foldl([J, Seen, [J|Seen]]>>(explain_dependency(J, Seen)), Jobs, [], _).
 
-% ============================================================
-%  ORIGINAL ALLOCATION HELPERS (kept for preemption / FCFS / RR)
-% ============================================================
-
 build_vm_states(States) :-
     all_vms(VMs),
     maplist([V, vm_state(V,C,M)]>>(get_cpu_cap(V,C), get_mem_cap(V,M)), VMs, States).
@@ -219,11 +186,6 @@ update_vm_state([X|Rest], VM, Job, [X|Updated]) :-
     X = vm_state(Other,_,_), Other \= VM,
     update_vm_state(Rest, VM, Job, Updated).
 
-
-% ============================================================
-%  TOPOLOGICAL SORT (enhanced with validation)
-% ============================================================
-
 topo_sort(AllJobs, Sorted) :- topo_visit(AllJobs, [], Sorted).
 
 topo_visit([], Visited, Visited).
@@ -237,7 +199,7 @@ topo_visit([J|Rest], Visited, Sorted) :-
     ).
 
 safe_topo_sort(Jobs, Sorted) :-
-    ( validate_dag(Jobs) -> true ; true ),   % report but don't abort
+    ( validate_dag(Jobs) -> true ; true ),
     ( catch(topo_sort(Jobs, Sorted), _, fail) -> true ; sort_jobs(Jobs, Sorted) ).
 
 is_high_priority(Job) :- get_priority(Job, high).
@@ -246,10 +208,6 @@ sort_jobs(Jobs, Sorted) :-
     include(is_high_priority, Jobs, High),
     exclude(is_high_priority, Jobs, Low),
     append(High, Low, Sorted).
-
-% ============================================================
-%  DECISION TREE INSTRUMENTATION
-% ============================================================
 
 dt_init :-
     retractall(dt_node(_,_,_,_,_,_)),
@@ -273,20 +231,6 @@ dt_mark_path(ID) :-
     dt_set_status(ID, optimal),
     dt_mark_path(PID).
 
-% ============================================================
-%  A* SEARCH
-% ============================================================
-% State:   astar_state(Remaining, Assigned, VMStates, GCost)
-%   Remaining  = jobs not yet scheduled (in topo order)
-%   Assigned   = list of (Job, VM) pairs decided so far
-%   VMStates   = current vm_state list
-%   GCost      = actual cost accumulated so far
-%
-% Heuristic h(State):
-%   For each remaining job, take the minimum VM cost among VMs
-%   that have enough total capacity (optimistic — ignores contention).
-%   This is ADMISSIBLE: never overestimates true remaining cost.
-
 heuristic([], 0).
 heuristic([Job|Rest], H) :-
     all_vms(VMs),
@@ -300,9 +244,6 @@ heuristic([Job|Rest], H) :-
     ( Costs = [] -> MinC = 0 ; min_list(Costs, MinC) ),
     heuristic(Rest, HR),
     H is MinC + HR.
-
-% Open list entry: f_cost-astar_state(...)
-% We simulate a priority queue using a sorted list on f = g + h
 
 astar_search(InitState, BestAssign, BestCost, BestNodeID) :-
     InitState = astar_state(Jobs, [], VMStates, 0),
@@ -363,16 +304,11 @@ expand_astar(astar_state([Job|Rest], Assigned, VMStates, GCost, ParentID), Succe
         Successors
     ).
 
-% Build trace from A* assignment for display
 build_trace([], []).
 build_trace([(Job, VM)|Rest], [Exp|Trace]) :-
     get_cost(VM, C),
     atomic_list_concat([Job, '->', VM, ' cost=', C], Exp),
     build_trace(Rest, Trace).
-
-% ============================================================
-%  DECISION TREE VISUALIZATION
-% ============================================================
 
 n_spaces(N, S) :-
     length(Codes, N), maplist(=(0' ), Codes), atom_codes(S, Codes).
@@ -478,12 +414,6 @@ find_best_schedule(Jobs, BestAssign, BestCost, BestTrace) :-
         BestAssign = [], BestCost = -1, BestTrace = []
     ).
 
-
-
-% ============================================================
-%  PRINT UTILITIES
-% ============================================================
-
 print_assignments([]).
 print_assignments([(J,V)|Rest]) :-
     format('  ~w -> ~w~n', [J,V]), print_assignments(Rest).
@@ -504,10 +434,6 @@ print_vm_table([V|Rest]) :-
     get_cpu_cap(V,C), get_mem_cap(V,M), get_cost(V,Co), get_speed(V,S),
     format('  ~w | cpu=~w mem=~w cost=~w speed=~w~n', [V,C,M,Co,S]),
     print_vm_table(Rest).
-
-% ============================================================
-%  USER INPUT
-% ============================================================
 
 add_job :-
     nl, write('--- Add New Job ---'), nl,
@@ -591,10 +517,6 @@ remove_vm(VID) :-
         format('[ERROR] VM ~w not found.~n', [VID])
     ).
 
-% ============================================================
-%  QUERY HELPERS
-% ============================================================
-
 check_job(Job, VM) :-
     build_vm_states(States),
     member(vm_state(VM,CPU,MEM), States),
@@ -614,10 +536,6 @@ valid_vms_for(Job, VMs) :-
 show_order(Order) :-
     all_jobs(Jobs),
     safe_topo_sort(Jobs, Order).
-
-% ============================================================
-%  MAIN REPORT
-% ============================================================
 
 run :-
     nl,
@@ -643,12 +561,10 @@ run :-
         print_vm_table(UserVMs)
     ; true ),
 
-    % Build and display RAG
     all_jobs(AllJobs),
     build_rag,
     print_rag,
 
-    % Dependency validation report
     print_dependency_report(AllJobs),
 
     nl, write('--- A* Optimal Schedule ---'), nl,
